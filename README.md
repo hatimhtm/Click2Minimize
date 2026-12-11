@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <em><strong>Click an app's dock icon to minimize its windows.</strong> macOS doesn't ship with this behaviour by default: Click2Minimize is a ~570-LOC Swift menu-bar utility that adds it. Accessory app, no window, no telemetry. Lives in the menu bar, runs an event tap, talks to the dock via Accessibility + AppleScript. Free to use personally, not for commercial reuse (see <a href="LICENSE">LICENSE</a>).</em>
+  <em><strong>Click an app's dock icon to minimize its windows.</strong> macOS doesn't ship with this behaviour by default: Click2Minimize is a ~500-LOC Swift menu-bar utility that adds it. Accessory app, no window, no telemetry. Lives in the menu bar, runs an event tap, talks to the dock via Accessibility. Free to use personally, not for commercial reuse (see <a href="LICENSE">LICENSE</a>).</em>
 </p>
 
 ## What it does
@@ -29,29 +29,23 @@ When you click the dock icon of an already-focused app, macOS does nothing: the 
 ## How it works
 
 ```
-                                                 ┌─────────────────────┐
-                                                 │ NSWorkspace notifs  │
-                                                 │  (launch · activate │
-                                                 │   · space change)   │
-                                                 └──────────┬──────────┘
-                                                            │ debounced 300ms
-                                                            ▼
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────────────┐
-│ CGEvent tap     │───▶│ hit-test mouse  │───▶│ AppleScript query Dock  │
-│ (left mousedown)│    │ vs dock rects   │    │ → rects + app names     │
-└─────────────────┘    └─────────────────┘    └─────────────────────────┘
-                                │
-                                ▼
-              ┌─────────────────────────────────────────┐
-              │ AXUIElement → set kAXMinimized = true   │
-              │ on every visible window of the app      │
-              └─────────────────────────────────────────┘
+┌─────────────────┐    ┌──────────────────────────┐    ┌───────────────────────┐
+│ CGEvent tap     │───▶│ AX hit-test on the Dock  │───▶│ match running app by  │
+│ (left mousedown)│    │ → item under the cursor  │    │ the item's bundle URL │
+└─────────────────┘    └──────────────────────────┘    └───────────┬───────────┘
+         ▲                                                         │
+         │ re-enable / recreate                                    ▼
+┌────────┴────────┐                    ┌─────────────────────────────────────────┐
+│ 3s watchdog     │                    │ AXUIElement → set kAXMinimized = true   │
+│ → menu-bar state│                    │ on every visible window of the app      │
+└─────────────────┘                    └─────────────────────────────────────────┘
 ```
 
-- **Event tap** runs at `cghidEventTap` / `tailAppendEventTap`, captures left mouse-down only.
-- **Dock rects** are cached and refreshed on a trailing-edge 300ms debounce: bursts of `didLaunch / didActivate / activeSpaceDidChange` collapse into a single AppleScript call.
+- **Event tap** runs at `cghidEventTap` / `tailAppendEventTap`, captures left mouse-down only. macOS disables a tap whose callback is slow or while secure input is active; the callback re-enables it, and a 3-second watchdog re-enables or recreates it (including after Accessibility is granted post-launch).
+- **Dock lookup** happens at click time: `AXUIElementCopyElementAtPosition` on the Dock process returns the item under the cursor, which is matched to a running app by bundle URL. No cached rects, no AppleScript, no name matching.
 - **Window minimization** goes through `AXUIElementSetAttributeValue(kAXMinimizedAttribute)`: the proper accessibility API, not key-event simulation.
-- **Fullscreen detection** reads `AXFullScreen` on the frontmost app's windows (rewritten in 1.5: the old check was inspecting Click2Minimize's own windows).
+- **Fullscreen detection** reads `AXFullScreen` on the frontmost app's windows (rewritten in 1.5: the old check was inspecting Click2Minimize's own windows). It runs only after the click is known to be on the active app's dock icon, and every accessibility call in the callback is capped at 0.5s, so a hung app can't stall the tap.
+- **Status** is shown in the menu bar: normal icon = active, pause = disabled in Settings, warning triangle = not working. The first line of the menu says why.
 
 ## Highlights
 
@@ -62,9 +56,17 @@ When you click the dock icon of an already-focused app, macOS does nothing: the 
 | **No background daemon** | Just one process, registers a `CGEvent` tap via Accessibility |
 | **Modern Swift logging** | `os.Logger` with subsystem + privacy modifiers; no `print()` spam in Release |
 | **Opt-in launch-at-login** | SwiftUI toggle wires `SMAppService.mainApp` register/unregister; was unconditional before 1.5 |
-| **Fallback dock scan** | If `AXUIElement` can't read the dock list, an AppleScript fallback recovers app names from `System Events` |
+| **Self-healing** | Tap is re-enabled or recreated automatically; menu-bar icon shows whether the app is actually working |
+| **One permission** | Accessibility only; no Automation / Apple Events |
 | **Universal binary** | `xcodebuild -configuration Release` produces arm64 + x86_64; ad-hoc signed DMG |
 | **Source-available** | PolyForm Noncommercial 1.0.0: read it, learn from it, run it personally, don't ship it |
+
+## Unreleased
+
+- **Fixed**: the app could silently stop working until relaunched. The tap callback ignored `tapDisabledByTimeout` / `tapDisabledByUserInput`; it now re-enables the tap, backed by a 3-second watchdog.
+- **Fixed**: a failed AppleScript dock query (e.g. error -1728 when an item vanished mid-enumeration) emptied the rect cache, so every click was ignored. The dock is now hit-tested live through Accessibility; AppleScript and the Automation permission are gone.
+- **Improved**: menu-bar icon and a status line in the menu show whether the app is active, paused, or not working.
+- **Improved**: no quit-and-relaunch after granting Accessibility.
 
 ## 2.1: what changed from 2.0
 
@@ -82,7 +84,7 @@ When you click the dock icon of an already-focused app, macOS does nothing: the 
 1. Grab the latest `.dmg` from [Releases](../../releases/latest).
 2. Open it, drag `Click2Minimize.app` into `/Applications`.
 3. Launch it. You'll be prompted for **Accessibility** permission: open System Settings → Privacy & Security → Accessibility, toggle Click2Minimize on.
-4. If you use Catalyst / Electron apps and want the fallback to work cleanly, also grant **Automation** (asked on first need).
+4. Check the menu-bar icon: a warning triangle means the app isn't working, and the first line of its menu says why. It starts working by itself once permission is granted, no relaunch needed.
 
 The DMG is ad-hoc signed, so the first launch will need a right-click → Open to get past Gatekeeper.
 
