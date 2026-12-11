@@ -2,7 +2,6 @@ import Cocoa
 import CoreGraphics
 import SwiftUI
 import ApplicationServices
-import Combine
 import ServiceManagement
 import Foundation
 import os.log
@@ -17,7 +16,9 @@ struct Click2MinimizeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("Click2Minimize", image: "MenuBarIcon") {
+        MenuBarExtra {
+            StatusText(delegate: appDelegate)
+            Divider()
             Button(action: appDelegate.openPopupWindow, label: { Text("Settings") })
             Divider()
             
@@ -25,10 +26,11 @@ struct Click2MinimizeApp: App {
             Button(action: appDelegate.openAccessibilityPreferences, label: { Text("Accessibility Preferences") })
 
             // New button to open System Preferences for Automation
-            Button(action: appDelegate.openAutomationPreferences, label: { Text("Automation Preferences") })
             Divider()
 
             Button(action: appDelegate.quitApp, label: { Text("Quit") })
+        } label: {
+            StatusIcon(delegate: appDelegate)
         }
     }
 
@@ -42,11 +44,37 @@ struct Click2MinimizeApp: App {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+/// Menu-bar icon: normal glyph when the tap is live, warning/pause glyph otherwise.
+struct StatusIcon: View {
+    @ObservedObject var delegate: AppDelegate
+    var body: some View {
+        switch delegate.status {
+        case .active: Image("MenuBarIcon")
+        case .paused: Image(systemName: "pause.circle")
+        case .noPermission, .tapFailed: Image(systemName: "exclamationmark.triangle.fill")
+        }
+    }
+}
+
+struct StatusText: View {
+    @ObservedObject var delegate: AppDelegate
+    var body: some View { Text(delegate.status.rawValue) }
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    enum Status: String {
+        case active = "● Active"
+        case paused = "○ Paused (disabled in Settings)"
+        case noPermission = "⚠ Not working: Accessibility permission missing"
+        case tapFailed = "⚠ Not working: event tap unavailable"
+    }
+    /// Cap on each accessibility call made inside the tap callback, so a hung
+    /// target app cannot stall the callback long enough for macOS to disable the tap.
+    static let axTimeout: Float = 0.5
+    @Published var status: Status = .tapFailed
+    private var statusTimer: Timer?
     var eventTap: CFMachPort?
     var mainWindow: NSWindow?
-    var cancellables = Set<AnyCancellable>()
-    var dockItems: [DockItem] = [] // Global variable to hold dock item rectangles
     private var isClickToMinimizeEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "ClickToMinimizeEnabled") == nil {
             UserDefaults.standard.set(true, forKey: "ClickToMinimizeEnabled")
@@ -54,9 +82,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return UserDefaults.standard.bool(forKey: "ClickToMinimizeEnabled")
     }()
-    var appDict: [String: String] = [:]
     var currentVersion: String = ""
-    private var dockUpdateTask: DispatchWorkItem?
      
     @objc func quitApp() {
         NSApplication.shared.terminate(self)
@@ -96,21 +122,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Register for ClickToHideStateChanged notifications
         NotificationCenter.default.addObserver(self, selector: #selector(updateClickToHideState(_:)), name: NSNotification.Name("ClickToHideStateChanged"), object: nil)
 
-        // Start observing Dock changes.
-        let center = NSWorkspace.shared.notificationCenter
-        center.addObserver(self, selector: #selector(dockChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
-        center.addObserver(self, selector: #selector(dockChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        center.addObserver(self, selector: #selector(dockChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
-        center.addObserver(self, selector: #selector(dockChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-
         if launchAtLoginEnabled {
             registerLoginItem()
         }
-        setupAppDict()
-        setupEventTap()
-
         log.info("Click2Minimize launched")
-        updateDockItems()
+
+        // Watchdog: macOS can disable the tap (timeout, secure input) or the
+        // permission can be granted/revoked after launch. Re-check every few
+        // seconds, self-heal, and publish the state to the menu bar.
+        refreshStatus()
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.refreshStatus()
+        }
     }
 
     /// Whether the user has opted in to launch-at-login. Default: false.
@@ -134,33 +157,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func dockChanged(notification: Notification) {
-        // Update dock items whenever a relevant event occurs
-        updateDockItems()
+    func refreshStatus() {
+        var new: Status
+        if !AXIsProcessTrusted() {
+            // A tap created under a revoked grant never delivers again; drop it
+            // so a fresh one is created once permission is back.
+            if let tap = eventTap { CFMachPortInvalidate(tap); eventTap = nil }
+            new = .noPermission
+        } else {
+            if eventTap == nil { setupEventTap() }
+            if let tap = eventTap {
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    log.info("event tap was disabled — re-enabling")
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                new = CGEvent.tapIsEnabled(tap: tap) ? .active : .tapFailed
+            } else {
+                new = .tapFailed
+            }
+        }
+        if new == .active && !isClickToMinimizeEnabled { new = .paused }
+        if new != status { status = new }
     }
 
-    @objc func updateDockItems() {
-        // Trailing-edge debounce: coalesce bursts of dock-changed events
-        // (launch / activate / space change all fire together) into a single
-        // AppleScript query.
-        dockUpdateTask?.cancel()
-        let task = DispatchWorkItem { [weak self] in self?.performDockUpdate() }
-        dockUpdateTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: task)
-    }
-
-    private func performDockUpdate() {
-        getDockRects().sink { [weak self] dockItems in
-            self?.dockItems = dockItems ?? []
-        }.store(in: &cancellables)
-        log.debug("dock items refreshed")
-    }
-
-    func setupAppDict() {
-        appDict["Visual Studio Code"] = "Code"
-        appDict["Rosetta Stone Learn Languages"] = "Rosetta Stone"
-    }
-    
     func setupEventTap() {
         let eventMask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) // Capture only left mouse clicks
         
@@ -191,32 +210,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static func eventTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent?, appDelegate: AppDelegate) -> Unmanaged<CGEvent>? {
         guard let event = event else { return nil }
 
-        // Pass-through if disabled or the frontmost app is fullscreen.
-        if !appDelegate.isClickToMinimizeEnabled || appDelegate.isFrontmostAppFullscreen() {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let mouseLocation = event.location
-
-        guard let dockItem = appDelegate.dockItems.first(where: { $0.rect.contains(mouseLocation) }) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        if ignoredDockItems.contains(dockItem.appID) {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let runningApps = NSWorkspace.shared.runningApplications
-        guard let app = runningApps.first(where: {
-            $0.localizedName == dockItem.appID || $0.localizedName == appDelegate.appDict[dockItem.appID]
-        }) else {
-            log.debug("no running application matched dock item: \(dockItem.appID, privacy: .public)")
+        // macOS disables a tap whose callback was too slow, or during secure
+        // input. Without this the app silently stops working until relaunch.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = appDelegate.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
 
         // Only minimize when the user clicks the dock icon of the already-active app
         // (matching the Windows-taskbar behaviour). Otherwise let the default click through.
-        guard app.isActive && !app.isHidden else {
+        // Dock hit-test comes first: it only talks to the Dock, so ordinary
+        // clicks never wait on a (possibly hung) frontmost app.
+        guard appDelegate.isClickToMinimizeEnabled,
+              let app = AppDelegate.runningApp(atDockPoint: event.location),
+              app.isActive, !app.isHidden,
+              !appDelegate.isFrontmostAppFullscreen() else {
             return Unmanaged.passUnretained(event)
         }
 
@@ -228,8 +236,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return Unmanaged.passUnretained(event)
     }
 
+    /// The running app whose Dock icon is at `point`, asked live from the Dock's
+    /// accessibility tree (no cached rects, no AppleScript, no name matching).
+    static func runningApp(atDockPoint point: CGPoint) -> NSRunningApplication? {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
+        let dockElement = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(dockElement, axTimeout)
+
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(dockElement, Float(point.x), Float(point.y), &hit) == .success,
+              let item = hit else { return nil }
+
+        var subrole: CFTypeRef?, urlRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(item, kAXSubroleAttribute as CFString, &subrole) == .success,
+              subrole as? String == "AXApplicationDockItem",
+              AXUIElementCopyAttributeValue(item, kAXURLAttribute as CFString, &urlRef) == .success,
+              let url = (urlRef as? URL)?.standardizedFileURL else { return nil }
+
+        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }
+    }
+
     static func minimizeAppWindows(for app: NSRunningApplication) -> Bool {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, axTimeout)
         var windowsRef: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
         
@@ -257,6 +286,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func isFrontmostAppFullscreen() -> Bool {
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
         let element = AXUIElementCreateApplication(frontApp.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, AppDelegate.axTimeout)
 
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRef) == .success,
@@ -274,75 +304,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    // Define a struct to hold the dock item information
-    struct DockItem {
-        let rect: NSRect
-        let appID: String
-    }
-
-    func getDockRects() -> Future<[DockItem]?, Never> {
-        return Future { promise in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var dockItems: [DockItem] = []
-                
-                let script = """
-                tell application "System Events"
-                    set dockItemList to {}
-                    tell process "Dock"
-                        set dockItems to every UI element of list 1
-                        repeat with dockItem in dockItems
-                            set dockPosition to position of dockItem
-                            set dockSize to size of dockItem
-                            set appID to name of dockItem -- Get the application name
-                            set end of dockItemList to {dockPosition, dockSize, appID}
-                        end repeat
-                        return dockItemList
-                    end tell
-                end tell
-                """
-                
-                var error: NSDictionary?
-                if let appleScript = NSAppleScript(source: script) {
-                    let result = appleScript.executeAndReturnError(&error)
-                    if let error = error {
-                        log.error("AppleScript error: \(String(describing: error), privacy: .public)")
-                        promise(.success(nil))
-                        return
-                    }
-                    
-                    if result.descriptorType == typeAEList {
-                        for index in 1...result.numberOfItems {
-                            if let item = result.atIndex(index) {
-                                // Each item is an array containing position, size, and app ID
-                                if let positionDescriptor = item.atIndex(1),
-                                   let sizeDescriptor = item.atIndex(2),
-                                   let appIDDescriptor = item.atIndex(3) {
-                                    
-                                    // Extract position values
-                                    let positionX = positionDescriptor.atIndex(1)?.doubleValue ?? 0
-                                    let positionY = positionDescriptor.atIndex(2)?.doubleValue ?? 0
-                                    
-                                    // Extract size values
-                                    let sizeWidth = sizeDescriptor.atIndex(1)?.doubleValue ?? 0
-                                    let sizeHeight = sizeDescriptor.atIndex(2)?.doubleValue ?? 0
-                                    
-                                    // Extract app ID (name)
-                                    let appID = appIDDescriptor.stringValue ?? "Unknown"
-                                    
-                                    let rect = NSRect(x: positionX, y: positionY, width: sizeWidth, height: sizeHeight)
-                                    let dockItem = DockItem(rect: rect, appID: appID)
-                                    dockItems.append(dockItem)
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                promise(.success(dockItems))
-            }
-        }
-    }
-
     func registerLoginItem() {
         do {
             if SMAppService.mainApp.status != .enabled {
@@ -358,6 +319,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             isClickToMinimizeEnabled = enabled
             // Save the new state to UserDefaults
             UserDefaults.standard.set(enabled, forKey: "ClickToMinimizeEnabled")
+            refreshStatus()
         }
     }
 
@@ -371,8 +333,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = 
         """
         To allow Click2Minimize to control the system dock, please enable accessibility permissions for it in System Preferences.
-        
-        Please relaunch app after permission granted.
+
+        It starts working automatically once permission is granted.
         """
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Preferences")
@@ -380,21 +342,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
             openAccessibilityPreferences()
-            // Quit the application as it won't work without permission
-            // Delay termination by 1 second
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                NSApplication.shared.terminate(nil)
-            }
         }
     }
 
     func openAccessibilityPreferences() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-        NSWorkspace.shared.open(url)
-    }
-
-    func openAutomationPreferences() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!
         NSWorkspace.shared.open(url)
     }
 

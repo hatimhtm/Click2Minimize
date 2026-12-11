@@ -56,7 +56,7 @@ struct ContentView: View {
 
             Divider()
 
-            Text("If the app doesn't work, enable Accessibility and Automation permissions from the menu-bar menu.")
+            Text("If the app doesn't work, check the status line in the menu-bar menu and grant Accessibility permission.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.leading)
