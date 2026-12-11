@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <em><strong>Click an app's dock icon to minimize its windows.</strong> macOS doesn't ship with this behaviour by default: Click2Minimize is a ~500-LOC Swift menu-bar utility that adds it. Accessory app, no window, no telemetry. Lives in the menu bar, runs an event tap, talks to the dock via Accessibility. Free to use personally, not for commercial reuse (see <a href="LICENSE">LICENSE</a>).</em>
+  <em><strong>Click an app's dock icon to minimize its windows.</strong> macOS doesn't ship with this behaviour by default: Click2Minimize is a ~570-LOC Swift menu-bar utility that adds it. Accessory app, no window, no telemetry. Lives in the menu bar, runs an event tap, talks to the dock via Accessibility. Free to use personally, not for commercial reuse (see <a href="LICENSE">LICENSE</a>).</em>
 </p>
 
 ## What it does
